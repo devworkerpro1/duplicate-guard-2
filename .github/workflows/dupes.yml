@@ -1,0 +1,71 @@
+name: Duplicate Guard
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+permissions:
+  issues: write
+jobs:
+  detect:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const stop = new Set(['the', 'and', 'for', 'when', 'with', 'not', 'are', 'you', 'can', 'does']);
+            const tokens = (t) => new Set(t.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !stop.has(w)));
+            const me = context.payload.issue;
+            const mine = tokens(me.title);
+            const all = await github.paginate(github.rest.issues.listForRepo, { ...context.repo, state: 'all', per_page: 100 });
+            let best = null;
+            for (const i of all) {
+              if (i.pull_request || i.number === me.number) continue;
+              if (i.labels.some((l) => l.name === 'duplicate')) continue;
+              const other = tokens(i.title);
+              const common = [...mine].filter((w) => other.has(w)).length;
+              const union = new Set([...mine, ...other]).size;
+              const score = union ? common / union : 0;
+              if (!best || score > best.score) best = { number: i.number, score };
+            }
+            const pct = best ? Math.round(best.score * 100) : 0;
+            const params = { ...context.repo, issue_number: me.number };
+            const ensure = async (name, color) => {
+              try {
+                await github.rest.issues.createLabel({ ...context.repo, name, color });
+              } catch (e) {
+                if (e.status !== 422) throw e;
+              }
+            };
+            let outcome = 'unique';
+            if (best && best.score >= 0.5) {
+              await ensure('duplicate', 'cfd3d7');
+              await github.rest.issues.addLabels({ ...params, labels: ['duplicate'] });
+              await github.rest.issues.createComment({ ...params, body: 'Closing as a duplicate of #' + best.number + ' (' + pct + '% title match). Comment `/not-duplicate` to reopen.' });
+              await github.rest.issues.update({ ...params, state: 'closed', state_reason: 'not_planned' });
+              outcome = 'duplicate of #' + best.number;
+            } else if (best && best.score >= 0.3) {
+              await ensure('possible-duplicate', 'fbca04');
+              await github.rest.issues.addLabels({ ...params, labels: ['possible-duplicate'] });
+              await github.rest.issues.createComment({ ...params, body: 'Related to #' + best.number + ' (' + pct + '% title match). Please check it before continuing.'});
+              outcome = 'related to #' + best.number;
+            }
+            await core.summary.addRaw('Issue #' + me.number + ': ' + outcome + ' (best match ' + pct + '%)').addEOL().write();
+  override:
+    if: github.event_name == 'issue_comment' && github.event.comment.author_association == 'OWNER' && startsWith(github.event.comment.body, '/not-duplicate')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const params = { ...context.repo, issue_number: context.issue.number };
+            const issue = await github.rest.issues.get(params);
+            if (!issue.data.labels.some((l) => l.name === 'duplicate')) {
+              await core.summary.addRaw('Not labeled duplicate, nothing to do').addEOL().write();
+              return;
+            }
+            await github.rest.issues.removeLabel({ ...params, name: 'duplicate' });
+            await github.rest.issues.update({ ...params, state: 'open', state_reason: 'reopened' });
+            await github.rest.issues.createComment({ ...params, body: 'Reopened. Marked as not a duplicate' });
+            await core.summary.addRaw('Reopened #' + params.issue_number).addEOL().write();
